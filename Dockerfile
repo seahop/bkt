@@ -62,7 +62,10 @@ USER 10001:10001
 ENTRYPOINT ["./main"]
 
 # ── Stage 3b: omnibus — backend + bundled Postgres (single-container path) ─────
-FROM postgres:18-alpine AS omnibus
+# Pinned to the Alpine release: postgresql16 (needed for pg_upgrade below) is
+# only packaged through Alpine 3.24; the floating 18-alpine tag moved to 3.25,
+# which ships postgresql17 only. Bump this when dropping the 16 -> 18 upgrade.
+FROM postgres:18-alpine3.24 AS omnibus
 # postgresql16 provides the previous major's binaries (/usr/libexec/postgresql16)
 # so the entrypoint can pg_upgrade an existing /data/pgdata cluster in place.
 RUN apk --no-cache upgrade && apk add --no-cache bash openssl tini su-exec ca-certificates wget postgresql16

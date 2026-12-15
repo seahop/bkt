@@ -6,9 +6,11 @@ import (
 	"crypto/sha256"
 	"encoding/base64"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"log"
+	"net"
 	"net/http"
 	"net/url"
 	"regexp"
@@ -90,9 +92,10 @@ type OIDCHandler struct {
 
 	httpClient *http.Client
 
-	discMu sync.Mutex
-	disc   *oidcDiscovery
-	discAt time.Time
+	discMu      sync.Mutex
+	disc        *oidcDiscovery
+	discAt      time.Time // when disc was last fetched successfully
+	discRetryAt time.Time // after a failed refresh, serve disc stale until then
 }
 
 // oidcHTTPClient carries a timeout so a hung provider can't pin a goroutine.
@@ -101,6 +104,24 @@ var oidcHTTPClient = &http.Client{Timeout: 15 * time.Second}
 // oidcDiscoveryTTL bounds how long a discovery document is reused. Providers
 // rotate keys far more often than endpoints, and JWKS has its own cache.
 const oidcDiscoveryTTL = 10 * time.Minute
+
+// oidcDiscoveryMaxStale bounds how long a document may be served after its
+// refreshes start failing. Endpoints almost never change, so a cached copy
+// beats failing every login while the provider (or the path to it) blips; the
+// bound keeps a persistent failure from being masked indefinitely.
+const oidcDiscoveryMaxStale = 24 * time.Hour
+
+// oidcDiscoveryRetryAfter is how long a stale document is served without
+// re-trying the fetch after a failed refresh, so an unreachable provider
+// doesn't add a timeout to every login.
+const oidcDiscoveryRetryAfter = 30 * time.Second
+
+// oidcDiscoveryRetryDelay is the pause before the single retry of a
+// transiently failed discovery fetch. A variable so tests can zero it.
+var oidcDiscoveryRetryDelay = 500 * time.Millisecond
+
+// oidcDiscoveryMaxBytes caps the discovery document we are willing to read.
+const oidcDiscoveryMaxBytes = 1 << 20
 
 // oidcStateTTL is the lifetime (seconds) of the state/verifier/nonce cookies:
 // long enough for an MFA prompt at the IdP, short enough to bound replay.
@@ -263,39 +284,70 @@ func (h *OIDCHandler) Settings() OIDCProviderSettings { return h.s }
 
 // discover fetches (and caches) the provider's discovery document so endpoints
 // and the JWKS URI come from provider-advertised values rather than hand-built
-// URLs.
+// URLs. When a refresh fails for any reason, the last good document keeps
+// being served (up to oidcDiscoveryMaxStale) instead of failing logins.
 func (h *OIDCHandler) discover() (*oidcDiscovery, error) {
 	h.discMu.Lock()
 	defer h.discMu.Unlock()
-	if h.disc != nil && time.Since(h.discAt) < oidcDiscoveryTTL {
+	now := time.Now()
+	if h.disc != nil && (now.Sub(h.discAt) < oidcDiscoveryTTL || now.Before(h.discRetryAt)) {
 		return h.disc, nil
 	}
+	d, err := h.fetchDiscovery()
+	if err == nil {
+		h.disc, h.discAt, h.discRetryAt = d, time.Now(), time.Time{}
+		return d, nil
+	}
+	if h.disc != nil && time.Since(h.discAt) < oidcDiscoveryMaxStale {
+		h.discRetryAt = time.Now().Add(oidcDiscoveryRetryAfter)
+		log.Printf("WARNING: %s SSO (%s): discovery refresh failed, serving the document cached %s ago: %v",
+			h.s.DisplayName, h.s.Key, time.Since(h.discAt).Round(time.Second), err)
+		return h.disc, nil
+	}
+	return nil, err
+}
+
+// fetchDiscovery fetches and validates the discovery document, retrying once
+// after a transient failure (connection error, 5xx, 429).
+func (h *OIDCHandler) fetchDiscovery() (*oidcDiscovery, error) {
+	d, retryable, err := h.fetchDiscoveryOnce()
+	if err != nil && retryable {
+		time.Sleep(oidcDiscoveryRetryDelay)
+		d, _, err = h.fetchDiscoveryOnce()
+	}
+	return d, err
+}
+
+// fetchDiscoveryOnce makes one discovery request. retryable reports whether
+// the failure looks transient; timeouts are not retried, since a second
+// 15-second wait would only make the login slower.
+func (h *OIDCHandler) fetchDiscoveryOnce() (d *oidcDiscovery, retryable bool, err error) {
 	base := strings.TrimSuffix(h.s.IssuerURL, "/")
-	resp, err := h.httpClient.Get(base + "/.well-known/openid-configuration")
+	discURL := base + "/.well-known/openid-configuration"
+	resp, err := h.httpClient.Get(discURL)
 	if err != nil {
-		if h.disc != nil {
-			return h.disc, nil // stale but usable beats failing every login on a blip
-		}
-		return nil, fmt.Errorf("failed to fetch OIDC discovery: %w", err)
+		var nerr net.Error
+		timeout := errors.As(err, &nerr) && nerr.Timeout()
+		return nil, !timeout, fmt.Errorf("failed to fetch OIDC discovery: %w", err)
 	}
 	defer resp.Body.Close() //nolint:errcheck // best-effort close of response body
 	if resp.StatusCode != http.StatusOK {
-		return nil, fmt.Errorf("OIDC discovery returned status %s", resp.Status)
+		transient := resp.StatusCode >= 500 || resp.StatusCode == http.StatusTooManyRequests
+		return nil, transient, fmt.Errorf("OIDC discovery %s returned status %s", discURL, resp.Status)
 	}
-	var d oidcDiscovery
-	if err := json.NewDecoder(resp.Body).Decode(&d); err != nil {
-		return nil, fmt.Errorf("failed to decode OIDC discovery: %w", err)
+	var doc oidcDiscovery
+	if err := json.NewDecoder(io.LimitReader(resp.Body, oidcDiscoveryMaxBytes)).Decode(&doc); err != nil {
+		return nil, true, fmt.Errorf("failed to decode OIDC discovery from %s: %w", discURL, err)
 	}
-	if d.JWKSURI == "" {
-		return nil, fmt.Errorf("OIDC discovery missing jwks_uri")
+	if doc.JWKSURI == "" {
+		return nil, false, fmt.Errorf("OIDC discovery missing jwks_uri")
 	}
 	// The advertised issuer must be the expected one (it also pins ID-token
 	// "iss", see verifyIDToken).
-	if err := h.checkDiscoveryIssuer(d.Issuer); err != nil {
-		return nil, err
+	if err := h.checkDiscoveryIssuer(doc.Issuer); err != nil {
+		return nil, false, err
 	}
-	h.disc, h.discAt = &d, time.Now()
-	return h.disc, nil
+	return &doc, false, nil
 }
 
 // ── Initiate ─────────────────────────────────────────────────────────────────
@@ -337,8 +389,17 @@ func (h *OIDCHandler) Initiate(c *gin.Context) {
 	c.SetCookie(h.s.CookiePrefix+"oidc_nonce", nonce, oidcStateTTL, "/", "", secure, true)
 
 	authEndpoint := ""
-	if disc, derr := h.discover(); derr == nil {
+	disc, derr := h.discover()
+	switch {
+	case derr == nil:
 		authEndpoint = disc.AuthorizationEndpoint
+	case h.s.VaultLegacyURLs:
+		// buildAuthURL falls back to the hand-built Vault UI URL.
+		log.Printf("WARNING: %s SSO (%s): discovery failed, using the legacy Vault authorize URL: %v", h.s.DisplayName, h.s.Key, derr)
+	default:
+		log.Printf("ERROR: %s SSO (%s): login could not start because provider discovery failed: %v", h.s.DisplayName, h.s.Key, derr)
+		h.redirectWithError(c, "discovery_failed", "Could not reach the sign-in provider, please try again ("+derr.Error()+")")
+		return
 	}
 	authURL, err := h.buildAuthURL(authEndpoint, state, generateCodeChallenge(codeVerifier), nonce)
 	if err != nil {

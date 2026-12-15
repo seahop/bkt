@@ -43,6 +43,8 @@ type fakeIdP struct {
 	extraIDClaims map[string]interface{}
 	userInfo      map[string]interface{}
 	advIssuer     *string // overrides the issuer advertised in discovery
+	discFailures  int     // fail this many discovery requests (-1: all of them)
+	discStatus    int     // status for failed discovery requests (default 503)
 
 	// recordings
 	gotVerifier   string
@@ -50,6 +52,7 @@ type fakeIdP struct {
 	gotBasicPass  string
 	gotPostSecret string
 	userInfoHits  int
+	discHits      int
 }
 
 func newFakeIdP(t *testing.T) *fakeIdP {
@@ -65,6 +68,18 @@ func newFakeIdP(t *testing.T) *fakeIdP {
 	f := &fakeIdP{rsaKey: rsaKey, ecKey: ecKey, clientID: "bkt-client", signWith: "RS256"}
 	mux := http.NewServeMux()
 	mux.HandleFunc("/.well-known/openid-configuration", func(w http.ResponseWriter, r *http.Request) {
+		f.discHits++
+		if f.discFailures != 0 {
+			if f.discFailures > 0 {
+				f.discFailures--
+			}
+			status := f.discStatus
+			if status == 0 {
+				status = http.StatusServiceUnavailable
+			}
+			http.Error(w, "upstream unavailable", status)
+			return
+		}
 		issuer := f.srv.URL
 		if f.advIssuer != nil {
 			issuer = *f.advIssuer
@@ -556,5 +571,127 @@ func TestOIDCExpectedIssuer(t *testing.T) {
 	h = f.handler(t, func(s *OIDCProviderSettings) { s.ExpectedIssuer = public; s.ExpectedIssuerEnv = "OIDC_EXPECTED_ISSUER" })
 	if _, err := h.authenticate(context.Background(), "good-code", "v", "n"); err == nil || !strings.Contains(err.Error(), "expected issuer") {
 		t.Fatalf("discovery issuer != expected issuer must fail, got %v", err)
+	}
+}
+
+// ── Discovery resilience ─────────────────────────────────────────────────────
+
+// initiateLocation runs Initiate and returns the redirect target.
+func initiateLocation(t *testing.T, h *OIDCHandler) string {
+	t.Helper()
+	gin.SetMode(gin.TestMode)
+	w := httptest.NewRecorder()
+	c, _ := gin.CreateTestContext(w)
+	c.Request = httptest.NewRequest(http.MethodGet, "/api/auth/oidc/login", nil)
+	h.Initiate(c)
+	if w.Code != http.StatusTemporaryRedirect {
+		t.Fatalf("Initiate status %d body %s", w.Code, w.Body.String())
+	}
+	return w.Header().Get("Location")
+}
+
+func noDiscoveryRetryDelay(t *testing.T) {
+	old := oidcDiscoveryRetryDelay
+	oidcDiscoveryRetryDelay = 0
+	t.Cleanup(func() { oidcDiscoveryRetryDelay = old })
+}
+
+// A failed refresh must not break logins while a good document is cached, and
+// must not be re-tried on every login while the provider is down.
+func TestOIDCDiscovery_StaleServedWhenRefreshFails(t *testing.T) {
+	noDiscoveryRetryDelay(t)
+	f := newFakeIdP(t)
+	h := f.handler(t, nil)
+	if _, err := h.discover(); err != nil {
+		t.Fatal(err)
+	}
+	h.discAt = time.Now().Add(-oidcDiscoveryTTL - time.Minute) // cache expired
+	f.discFailures = -1
+	f.discHits = 0
+
+	if loc := initiateLocation(t, h); !strings.HasPrefix(loc, f.srv.URL+"/authorize?") {
+		t.Fatalf("expected provider redirect from stale discovery, got %s", loc)
+	}
+	if f.discHits != 2 {
+		t.Errorf("refresh should be attempted with one retry, got %d hits", f.discHits)
+	}
+	if loc := initiateLocation(t, h); !strings.HasPrefix(loc, f.srv.URL+"/authorize?") {
+		t.Fatalf("second login: got %s", loc)
+	}
+	if f.discHits != 2 {
+		t.Errorf("refresh re-tried inside the back-off window: %d hits", f.discHits)
+	}
+
+	// Past the back-off the refresh is tried again, and recovery replaces the
+	// stale document.
+	h.discRetryAt = time.Now().Add(-time.Second)
+	f.discFailures = 0
+	if _, err := h.discover(); err != nil {
+		t.Fatal(err)
+	}
+	if f.discHits != 3 || time.Since(h.discAt) > time.Minute || !h.discRetryAt.IsZero() {
+		t.Errorf("recovery not recorded: hits=%d discAt=%v retryAt=%v", f.discHits, h.discAt, h.discRetryAt)
+	}
+}
+
+// Without a cached document the real failure must reach the user (and not
+// the misleading "did not advertise an authorization_endpoint").
+func TestOIDCInitiate_DiscoveryFailureReportsRealError(t *testing.T) {
+	noDiscoveryRetryDelay(t)
+	f := newFakeIdP(t)
+	f.discFailures = -1
+	h := f.handler(t, nil)
+
+	loc := initiateLocation(t, h)
+	u, err := url.Parse(loc)
+	if err != nil {
+		t.Fatal(err)
+	}
+	frag, _ := url.ParseQuery(u.Fragment)
+	if !strings.HasPrefix(loc, "https://console.example/auth/oidc/callback#") || frag.Get("error") != "discovery_failed" {
+		t.Fatalf("location %s", loc)
+	}
+	desc := frag.Get("error_description")
+	if !strings.Contains(desc, "503") || strings.Contains(desc, "did not advertise") {
+		t.Errorf("error_description should carry the real cause, got %q", desc)
+	}
+	if f.discHits != 2 {
+		t.Errorf("a 503 should be retried once, got %d hits", f.discHits)
+	}
+}
+
+// One transient failure is absorbed by the retry, even with nothing cached.
+func TestOIDCDiscovery_TransientFailureRetried(t *testing.T) {
+	noDiscoveryRetryDelay(t)
+	f := newFakeIdP(t)
+	f.discFailures = 1
+	h := f.handler(t, nil)
+	if loc := initiateLocation(t, h); !strings.HasPrefix(loc, f.srv.URL+"/authorize?") {
+		t.Fatalf("expected provider redirect after retry, got %s", loc)
+	}
+
+	// Client errors are not transient: no retry.
+	f2 := newFakeIdP(t)
+	f2.discFailures, f2.discStatus = -1, http.StatusNotFound
+	if _, err := f2.handler(t, nil).discover(); err == nil {
+		t.Fatal("404 discovery must fail")
+	}
+	if f2.discHits != 1 {
+		t.Errorf("404 should not be retried, got %d hits", f2.discHits)
+	}
+}
+
+// A document older than oidcDiscoveryMaxStale is not served.
+func TestOIDCDiscovery_StaleBounded(t *testing.T) {
+	noDiscoveryRetryDelay(t)
+	f := newFakeIdP(t)
+	h := f.handler(t, nil)
+	if _, err := h.discover(); err != nil {
+		t.Fatal(err)
+	}
+	h.discAt = time.Now().Add(-oidcDiscoveryMaxStale - time.Minute)
+	f.discFailures = -1
+	if _, err := h.discover(); err == nil || !strings.Contains(err.Error(), "503") {
+		t.Fatalf("expected the fetch error past max staleness, got %v", err)
 	}
 }

@@ -20,7 +20,7 @@ import (
 )
 
 // @title bkt API
-// @version 1.5.2
+// @version 1.5.3
 // @description Self-hosted S3-compatible object storage gateway
 // @contact.name bkt project
 // @contact.url https://bkt.tips
